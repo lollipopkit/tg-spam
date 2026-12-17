@@ -704,3 +704,191 @@ func TestCaptcha_TurnstileOIDC(t *testing.T) {
 		assert.Empty(t, c.turnstile.cfg.OIDC.ClientSecret, "kept by the oidc client only")
 	})
 }
+
+func TestCaptcha_TelegramLoginWidgetFallback(t *testing.T) {
+	const telegramWidgetCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; " +
+		"script-src https://telegram.org; frame-src https://oauth.telegram.org"
+
+	t.Run("validates and normalizes bot username", func(t *testing.T) {
+		c := newCaptcha(newCaptchaAPI("member"), 123, time.Minute, "")
+		base := TurnstileConfig{SiteKey: "k", Secret: "s", PublicURL: "https://v.example.com", Listen: ":0",
+			BotToken: testBotToken}
+		for _, bad := range []string{"@", " @ ", "@@bot", "bad\"bot", "bad bot", "bot/path", "bot<tag>", "bot?a=1", "bot#x", "bot'x"} {
+			cfg := base
+			cfg.BotUsername = bad
+			require.ErrorContains(t, c.WithTurnstile(cfg), "invalid bot username", bad)
+			assert.Nil(t, c.turnstile, "failed setup must leave turnstile nil: %q", bad)
+		}
+		cfg := base
+		cfg.BotUsername = " @lkg_mgmt_bot "
+		require.NoError(t, c.WithTurnstile(cfg))
+		assert.Equal(t, "lkg_mgmt_bot", c.turnstile.cfg.BotUsername)
+	})
+
+	t.Run("renders telegram login widget on missing login and completes OIDC flow via auth url", func(t *testing.T) {
+		idp := openidtest.New(t, "tg-bot")
+		api := newCaptchaAPI("member")
+		c := newCaptcha(api, 123, time.Minute, "")
+		require.NoError(t, c.WithTurnstile(TurnstileConfig{
+			PublicURL: "https://verify.example.com/", Listen: ":0", BotToken: testBotToken, BotUsername: "@lkg_mgmt_bot",
+			OIDC: config.CaptchaOIDCSettings{Issuer: idp.Srv.URL, ClientID: "tg-bot", ClientSecret: "oidc-secret"},
+		}))
+		c.turnstile.idp.HTTP = idp.Srv.Client()
+		t.Cleanup(c.Stop)
+		c.Start(bot.User{ID: 42}, "zh")
+		c.running.Wait()
+		nonce := postedNonce(t, c)
+
+		// opening without login_url query renders the Telegram Login Widget fallback
+		rec := doPage(c, http.MethodGet, nonce, "", nil)
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		body := rec.Body.String()
+		assert.Contains(t, body, "请点击下方按钮登录 Telegram")
+		assert.Contains(t, body, `src="https://telegram.org/js/telegram-widget.js?22"`)
+		assert.Contains(t, body, `data-telegram-login="lkg_mgmt_bot"`)
+		expectedAuthURL := "https://verify.example.com/v/" + nonce
+		assert.Contains(t, body, `data-auth-url="`+expectedAuthURL+`"`)
+		assert.NotContains(t, body, "data-sitekey")
+		assert.Equal(t, telegramWidgetCSP, rec.Header().Get("Content-Security-Policy"))
+
+		// another user and unknown nonce must not render the widget or loosen CSP
+		other := doPage(c, http.MethodGet, nonce, "", nil, loginQuery(43, time.Now(), testBotToken))
+		assert.Equal(t, http.StatusForbidden, other.Code)
+		assert.NotContains(t, other.Body.String(), "telegram-widget.js")
+		assert.Equal(t, pageCSP, other.Header().Get("Content-Security-Policy"))
+
+		unknown := doPage(c, http.MethodGet, "unknown", "", nil)
+		assert.Equal(t, http.StatusNotFound, unknown.Code)
+		assert.NotContains(t, unknown.Body.String(), "telegram-widget.js")
+		assert.Equal(t, pageCSP, unknown.Header().Get("Content-Security-Policy"))
+
+		// following data-auth-url with Telegram's signed login parameters proceeds straight to OIDC sign-in
+		u, err := url.Parse(expectedAuthURL)
+		require.NoError(t, err)
+		next := doPage(c, http.MethodGet, strings.TrimPrefix(u.Path, "/v/"), "", nil, member42())
+		require.Equal(t, http.StatusFound, next.Code, next.Body.String())
+		q := idp.Authorize(t, next.Header().Get("Location"))
+		done := doCallback(c, "code="+openidtest.GoodCode+"&state="+url.QueryEscape(q.Get("state")))
+		require.Equal(t, http.StatusOK, done.Code, done.Body.String())
+		assert.False(t, c.IsPending(42))
+		assertLifted(t, api, 42)
+	})
+
+	t.Run("turnstile mode rejects GET and POST without valid login and recovers via widget auth url", func(t *testing.T) {
+		api := newCaptchaAPI("member")
+		c := newCaptcha(api, 123, time.Minute, "")
+		require.NoError(t, c.WithTurnstile(TurnstileConfig{
+			SiteKey: "site-key", Secret: "secret", PublicURL: "https://verify.example.com", Listen: ":0",
+			BotToken: testBotToken, BotUsername: "lkg_mgmt_bot",
+		}))
+		fake := newFakeSiteverify(t, "verify.example.com")
+		c.turnstile.verifyURL = fake.srv.URL
+		t.Cleanup(c.Stop)
+
+		for _, tc := range []struct {
+			lang string
+			want string
+		}{
+			{"en", "Log in with Telegram below"},
+			{"ru", "Войдите через Telegram ниже"},
+		} {
+			c.Start(bot.User{ID: 42}, tc.lang)
+			c.running.Wait()
+			nonce := postedNonce(t, c)
+			rec := doPage(c, http.MethodGet, nonce, "", nil)
+			require.Equal(t, http.StatusForbidden, rec.Code, tc.lang)
+			assert.Contains(t, rec.Body.String(), tc.want, tc.lang)
+			assert.Contains(t, rec.Body.String(), `data-telegram-login="lkg_mgmt_bot"`, tc.lang)
+		}
+
+		nonce := postedNonce(t, c)
+		fake.solvedOn(nonce)
+		tampered := strings.Replace(member42(), "id=42", "id=43", 1)
+		for name, q := range map[string]string{
+			"missing":           "",
+			"stale":             loginQuery(42, time.Now().Add(-time.Hour), testBotToken),
+			"other bot's token": loginQuery(42, time.Now(), "999:other"),
+			"tampered":          tampered,
+		} {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				rec := doPage(c, method, nonce, "good", nil, q)
+				assert.Equal(t, http.StatusForbidden, rec.Code, "%s %s", name, method)
+				assert.Contains(t, rec.Body.String(), `data-telegram-login="lkg_mgmt_bot"`, "%s %s", name, method)
+				assert.Contains(t, rec.Body.String(), `data-auth-url="https://verify.example.com/v/`+nonce+`"`, "%s %s", name, method)
+				assert.NotContains(t, rec.Body.String(), "data-sitekey", "%s %s", name, method)
+				assert.Equal(t, telegramWidgetCSP, rec.Header().Get("Content-Security-Policy"), "%s %s", name, method)
+			}
+		}
+		assert.Empty(t, fake.forms, "siteverify must not run before telegram login succeeds")
+		assert.True(t, c.IsPending(42))
+
+		// after Telegram widget redirects back with signed query, Turnstile page loads and POST passes
+		page := doPage(c, http.MethodGet, nonce, "", nil, member42())
+		require.Equal(t, http.StatusOK, page.Code)
+		assert.Contains(t, page.Body.String(), "data-sitekey")
+		assert.NotContains(t, page.Body.String(), "telegram-widget.js")
+		assert.Contains(t, page.Header().Get("Content-Security-Policy"), "challenges.cloudflare.com")
+		assert.NotContains(t, page.Header().Get("Content-Security-Policy"), "telegram.org")
+
+		done := doPage(c, http.MethodPost, nonce, "good", nil, member42())
+		require.Equal(t, http.StatusOK, done.Code)
+		assert.False(t, c.IsPending(42))
+		assertLifted(t, api, 42)
+	})
+
+	t.Run("listener inherits BotUsername for turnstile fallback", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			listenerBot string
+			cfgBot      string
+			want        string
+		}{
+			"inherits from listener":           {"lkg_mgmt_bot", "", "lkg_mgmt_bot"},
+			"inherits when config is blank":    {"lkg_mgmt_bot", "   ", "lkg_mgmt_bot"},
+			"keeps explicit config username":   {"lkg_mgmt_bot", "@custom_bot", "custom_bot"},
+			"empty when neither is configured": {"", "", ""},
+		} {
+			t.Run(name, func(t *testing.T) {
+				api := newCaptchaAPI("member")
+				api.GetChatFunc = func(tbapi.ChatInfoConfig) (tbapi.ChatFullInfo, error) {
+					return tbapi.ChatFullInfo{Chat: tbapi.Chat{ID: 123}}, nil
+				}
+				api.GetChatAdministratorsFunc = func(tbapi.ChatAdministratorsConfig) ([]tbapi.ChatMember, error) {
+					return nil, nil
+				}
+				updates := make(chan tbapi.Update)
+				api.GetUpdatesChanFunc = func(tbapi.UpdateConfig) tbapi.UpdatesChannel { return updates }
+
+				l := &TelegramListener{
+					TbAPI:          api,
+					Group:          "testgroup",
+					BotUsername:    tc.listenerBot,
+					CaptchaEnabled: true,
+					CaptchaOnly:    true,
+					CaptchaTimeout: time.Minute,
+					CaptchaTurnstile: TurnstileConfig{
+						SiteKey: "site-key", Secret: "secret", PublicURL: "https://verify.example.com",
+						Listen: "127.0.0.1:0", BotToken: testBotToken, BotUsername: tc.cfgBot,
+					},
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- l.Do(ctx) }()
+				require.Eventually(t, func() bool { return len(api.GetUpdatesChanCalls()) == 1 }, time.Second, 10*time.Millisecond)
+				assert.Equal(t, tc.want, l.captcha.turnstile.cfg.BotUsername)
+				cancel()
+				<-done
+			})
+		}
+	})
+
+	t.Run("omits widget and keeps strict CSP when bot username is unset", func(t *testing.T) {
+		c, _, _ := newTurnstileCaptcha(t, time.Minute, "verify.example.com")
+		c.Start(bot.User{ID: 42}, "en")
+		c.running.Wait()
+		nonce := postedNonce(t, c)
+		rec := doPage(c, http.MethodGet, nonce, "", nil)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "telegram-widget.js")
+		assert.Equal(t, pageCSP, rec.Header().Get("Content-Security-Policy"))
+	})
+}

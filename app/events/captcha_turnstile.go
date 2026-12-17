@@ -38,11 +38,12 @@ import (
 // opens and relays still works, as with any captcha a human solves. the bot's domain must be set to the
 // PublicURL host with @BotFather /setdomain
 type TurnstileConfig struct {
-	SiteKey   string // public site key of the Turnstile widget
-	Secret    string // secret of the widget, for siteverify
-	PublicURL string // https base url without a path; its host must be a widget domain and the bot's domain
-	Listen    string // address of the page server, meant to be reached only through a tunnel or proxy
-	BotToken  string // telegram bot token, only the key derived from it to check login data is kept
+	SiteKey     string // public site key of the Turnstile widget
+	Secret      string // secret of the widget, for siteverify
+	PublicURL   string // https base url without a path; its host must be a widget domain and the bot's domain
+	Listen      string // address of the page server, meant to be reached only through a tunnel or proxy
+	BotToken    string // telegram bot token, only the key derived from it to check login data is kept
+	BotUsername string // telegram bot username without "@", for the login widget fallback when login_url data is missing
 	// OIDC asks members to sign in at an OpenID Connect issuer, after Turnstile when SiteKey is set, when its
 	// issuer is set. Any account of the issuer passes. The issuer must accept PublicURL + turnstileCallbackPath
 	// as a redirect url
@@ -86,6 +87,11 @@ func (c *captcha) WithTurnstile(cfg TurnstileConfig) error {
 	}
 	u, _ := url.Parse(cfg.PublicURL)
 	cfg.PublicURL = strings.TrimSuffix(cfg.PublicURL, "/")
+	rawBot := strings.TrimSpace(cfg.BotUsername)
+	cfg.BotUsername = strings.TrimPrefix(rawBot, "@")
+	if rawBot != "" && !validTelegramUsername(cfg.BotUsername) {
+		return fmt.Errorf("turnstile: invalid bot username %q", rawBot)
+	}
 	loginKey := sha256.Sum256([]byte(cfg.BotToken))
 	cfg.BotToken = "" // only the derived key is kept
 	c.turnstile = &turnstile{cfg: cfg, host: strings.ToLower(u.Hostname()), verifyURL: turnstileVerifyURL,
@@ -97,6 +103,17 @@ func (c *captcha) WithTurnstile(cfg TurnstileConfig) error {
 		c.turnstile.cfg.OIDC.ClientSecret = "" // kept by the client only
 	}
 	return nil
+}
+
+// validTelegramUsername reports whether s contains only characters Telegram allows in a bot username
+func validTelegramUsername(s string) bool {
+	for i := range len(s) {
+		ch := s[i]
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '_' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // newNonce returns a random url-safe token naming one challenge page, 128 bits
@@ -279,7 +296,11 @@ func (c *captcha) pageCaptcha(w http.ResponseWriter, r *http.Request) (p *pendin
 	userID, err := c.turnstile.telegramLogin(r.URL.Query())
 	if err != nil {
 		log.Printf("[INFO] captcha page for %s opened without valid telegram login: %v", p.user, err)
-		c.renderPage(w, r, http.StatusForbidden, lang, captchaText(lang, txtPageLogin), false)
+		if c.turnstile.cfg.BotUsername != "" {
+			c.renderTelegramLoginPage(w, r, lang, p.code)
+		} else {
+			c.renderPage(w, r, http.StatusForbidden, lang, captchaText(lang, txtPageLogin), false)
+		}
 		return nil, lang
 	}
 	if userID != p.user.ID {
@@ -448,12 +469,15 @@ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:c
 font:16px/1.5 system-ui,-apple-system,sans-serif;background:#f4f5f7;color:#1c1d1f}
 main{max-width:22rem;padding:2rem 1.5rem;text-align:center}
 .btn{display:inline-block;padding:.6rem 1.6rem;border-radius:.5rem;background:#2481cc;color:#fff;text-decoration:none}
+.tg-login{display:flex;justify-content:center;margin-top:1rem}
 @media (prefers-color-scheme:dark){body{background:#17181a;color:#e8e9eb}}
 </style>
 {{if .Widget}}<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>{{end}}
 </head><body><main>
 <p>{{.Text}}</p>
 {{if .Link}}<p><a class="btn" href="{{.Link}}">{{.LinkText}}</a></p>{{end}}
+{{if .TelegramBot}}<div class="tg-login"><script async src="https://telegram.org/js/telegram-widget.js?22"
+ data-telegram-login="{{.TelegramBot}}" data-size="large" data-auth-url="{{.TelegramAuthURL}}"></script></div>{{end}}
 {{if .Widget}}<form id="f" method="post">
 <div class="cf-turnstile" data-sitekey="{{.SiteKey}}" data-cdata="{{.Nonce}}"
  data-language="{{.WidgetLang}}" data-callback="done"></div>
@@ -474,36 +498,61 @@ func setPageHeaders(h http.Header) {
 	h.Set("Content-Security-Policy", pageCSP)
 }
 
+type captchaPageOpts struct {
+	status          int
+	lang            string
+	text            string
+	widget          bool
+	link            string
+	linkText        string
+	telegramAuthURL string
+}
+
 // renderPage writes a challenge page, with the Turnstile widget when widget is set. the form posts to the
 // page url itself, query included, so the telegram login data comes along
 func (c *captcha) renderPage(w http.ResponseWriter, r *http.Request, status int, lang, text string, widget bool) {
-	c.writePage(w, r, status, lang, text, widget, "", "")
+	c.writePage(w, r, captchaPageOpts{status: status, lang: lang, text: text, widget: widget})
 }
 
 // renderLinkPage writes a page with a button linking to link
 func (c *captcha) renderLinkPage(w http.ResponseWriter, r *http.Request, status int, lang, text, link, linkText string) {
-	c.writePage(w, r, status, lang, text, false, link, linkText)
+	c.writePage(w, r, captchaPageOpts{status: status, lang: lang, text: text, link: link, linkText: linkText})
 }
 
-func (c *captcha) writePage(w http.ResponseWriter, r *http.Request, status int, lang, text string, widget bool,
-	link, linkText string) {
+// renderTelegramLoginPage writes a 403 page with the Telegram Login Widget pointing back to this challenge page,
+// so members whose Telegram client did not attach login_url data can still prove their Telegram identity
+func (c *captcha) renderTelegramLoginPage(w http.ResponseWriter, r *http.Request, lang, nonce string) {
+	c.writePage(w, r, captchaPageOpts{
+		status:          http.StatusForbidden,
+		lang:            lang,
+		text:            captchaText(lang, txtPageLoginWidget),
+		telegramAuthURL: c.turnstile.cfg.PublicURL + "/v/" + nonce,
+	})
+}
+
+func (c *captcha) writePage(w http.ResponseWriter, r *http.Request, opts captchaPageOpts) {
 	h := w.Header()
 	setPageHeaders(h)
 	csp := pageCSP
 	scriptNonce := ""
-	if widget {
+	telegramBot := ""
+	switch {
+	case opts.widget:
 		scriptNonce = newNonce()
 		csp += "; script-src https://challenges.cloudflare.com 'nonce-" + scriptNonce + "'; " +
 			"frame-src https://challenges.cloudflare.com; connect-src https://challenges.cloudflare.com; form-action 'self'"
+	case opts.telegramAuthURL != "" && c.turnstile.cfg.BotUsername != "":
+		telegramBot = c.turnstile.cfg.BotUsername
+		csp += "; script-src https://telegram.org; frame-src https://oauth.telegram.org"
 	}
 	h.Set("Content-Security-Policy", csp)
-	w.WriteHeader(status)
+	w.WriteHeader(opts.status)
 	err := turnstilePage.Execute(w, struct {
-		Lang, WidgetLang, Title, Text, SiteKey, ScriptNonce, Nonce, Link, LinkText string
-		Widget                                                                     bool
-	}{Lang: lang, WidgetLang: turnstileLang(lang), Title: captchaText(lang, txtPageTitle), Text: text,
-		SiteKey: c.turnstile.cfg.SiteKey, ScriptNonce: scriptNonce, Nonce: r.PathValue("nonce"), Widget: widget,
-		Link: link, LinkText: linkText})
+		Lang, WidgetLang, Title, Text, SiteKey, ScriptNonce, Nonce, Link, LinkText, TelegramBot, TelegramAuthURL string
+		Widget                                                                                                   bool
+	}{Lang: opts.lang, WidgetLang: turnstileLang(opts.lang), Title: captchaText(opts.lang, txtPageTitle), Text: opts.text,
+		SiteKey: c.turnstile.cfg.SiteKey, ScriptNonce: scriptNonce, Nonce: r.PathValue("nonce"), Widget: opts.widget,
+		Link: opts.link, LinkText: opts.linkText, TelegramBot: telegramBot, TelegramAuthURL: opts.telegramAuthURL})
 	if err != nil {
 		log.Printf("[WARN] failed to render turnstile page: %v", err)
 	}
