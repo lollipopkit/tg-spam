@@ -553,7 +553,11 @@ func (r *userReports) sendReportNotification(ctx context.Context, reports []stor
 	}
 
 	// extract info from first report (all reports have same message/reported user)
-	firstReport := reports[0]
+	var firstReport storage.Report
+	for _, rep := range reports {
+		firstReport = rep
+		break
+	}
 	msgID := firstReport.MsgID
 	chatID := firstReport.ChatID
 	reportedUserID := firstReport.ReportedUserID
@@ -634,7 +638,11 @@ func (r *userReports) updateReportNotification(_ context.Context, reports []stor
 	}
 
 	// extract info from first report (all reports have same message/reported user/admin_msg_id)
-	firstReport := reports[0]
+	var firstReport storage.Report
+	for _, rep := range reports {
+		firstReport = rep
+		break
+	}
 	adminMsgID := firstReport.AdminMsgID
 	msgID := firstReport.MsgID
 	chatID := firstReport.ChatID

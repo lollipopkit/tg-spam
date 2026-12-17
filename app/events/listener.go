@@ -206,7 +206,11 @@ func (l *TelegramListener) Do(ctx context.Context) error {
 			}
 			defer l.captcha.Stop()
 			if l.CaptchaTurnstile.Pages() {
-				if err := l.captcha.WithTurnstile(l.CaptchaTurnstile); err != nil {
+				cfg := l.CaptchaTurnstile
+				if strings.TrimSpace(cfg.BotUsername) == "" {
+					cfg.BotUsername = l.BotUsername
+				}
+				if err := l.captcha.WithTurnstile(cfg); err != nil {
 					return fmt.Errorf("turnstile captcha: %w", err)
 				}
 				ln, err := l.captcha.ListenTurnstile()

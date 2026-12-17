@@ -287,6 +287,7 @@ const (
 	txtPageFailed
 	txtPageExpired
 	txtPageLogin
+	txtPageLoginWidget
 	txtPromptMotion    // default caption of the animation, with {user} and {timeout}
 	txtPromptTurnstile // default caption of the turnstile button
 	txtPageSignIn      // the sign-in step after turnstile, when the captcha asks for an account
@@ -316,6 +317,8 @@ var captchaTexts = map[string][]string{
 		txtPageExpired:  "This verification has expired or is already done.",
 		txtPageLogin: "Telegram did not say who opened this page. Go back to Telegram, press the button in the chat again " +
 			"and keep \"Log in as ...\" checked in the dialog, the bot needs it to know who you are.",
+		txtPageLoginWidget: "Telegram did not say who opened this page. Log in with Telegram below, or go back to Telegram, " +
+			"press the button in the chat again and keep \"Log in as ...\" checked.",
 		txtPromptMotion: "{user}, choose the number moving in the animation within {timeout}, otherwise you will be " +
 			"removed from the chat. Tap the animation if it does not play.",
 		txtPromptTurnstile: "{user}, press the button below and complete the check within {timeout}, " +
@@ -345,6 +348,8 @@ var captchaTexts = map[string][]string{
 		txtPageExpired:  "此验证已失效或已完成。",
 		txtPageLogin: "Telegram 没有提供你的身份。请返回 Telegram，重新点群里的按钮，并在弹出的确认框中保持勾选" +
 			"「以…身份登录」，bot 需要据此确认你的身份。",
+		txtPageLoginWidget: "Telegram 没有提供你的身份。请点击下方按钮登录 Telegram，或返回 Telegram 重新点群里的按钮，" +
+			"并在确认框中保持勾选「以…身份登录」。",
 		txtPromptMotion:     "{user}，请在 {timeout} 内选择动图中移动的数字，否则会被移出群组。动图不动请点一下。",
 		txtPromptTurnstile:  "{user}，请在 {timeout} 内点击下方按钮完成验证，否则会被移出群组。",
 		txtTestTimeoutPage:  "验证测试已超时（%s）。成员会被移出（仅为测试，你不受影响）",
@@ -373,6 +378,8 @@ var captchaTexts = map[string][]string{
 		txtPageExpired:  "Эта проверка устарела или уже пройдена.",
 		txtPageLogin: "Telegram не сообщил, кто открыл страницу. Вернитесь в Telegram, снова нажмите кнопку в чате " +
 			"и оставьте отмеченным «Войти как ...» в окне подтверждения, так бот узнает, кто вы.",
+		txtPageLoginWidget: "Telegram не сообщил, кто открыл страницу. Войдите через Telegram ниже или вернитесь в Telegram, " +
+			"снова нажмите кнопку в чате и оставьте отмеченным «Войти как ...».",
 		txtPromptMotion: "{user}, выберите число, которое движется на анимации, в течение {timeout}, иначе вы будете " +
 			"удалены из чата. Нажмите на анимацию, если она не воспроизводится.",
 		txtPromptTurnstile: "{user}, нажмите кнопку ниже и пройдите проверку в течение {timeout}, иначе вы будете " +
